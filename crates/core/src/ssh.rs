@@ -61,6 +61,96 @@ pub struct AuthPrompt {
     pub echo: bool,
 }
 
+fn is_login_password(prompt: &str) -> bool {
+    let label = prompt
+        .trim()
+        .trim_end_matches(':')
+        .trim_end()
+        .to_ascii_lowercase();
+    matches!(
+        label.as_str(),
+        "password"
+            | "passwort"
+            | "login password"
+            | "enter password"
+            | "enter your password"
+            | "benutzerpasswort"
+    ) || label
+        .strip_suffix("'s password")
+        .is_some_and(|user| !user.is_empty() && !user.contains(char::is_whitespace))
+        || label.rsplit_once(") ").is_some_and(|(prefix, field)| {
+            prefix.starts_with('(') && matches!(field, "password" | "passwort")
+        })
+}
+
+fn is_otp(prompt: &str) -> bool {
+    let label = prompt.to_lowercase();
+    label.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "otp"
+                | "totp"
+                | "hotp"
+                | "code"
+                | "passcode"
+                | "einmalpasswort"
+                | "einmalcode"
+                | "einmalkennwort"
+                | "verifizierungscode"
+                | "bestätigungscode"
+                | "sicherheitscode"
+                | "authentifizierungscode"
+        )
+    }) || label.contains("one-time password")
+        || label.contains("one time password")
+}
+
+fn answer_challenge(
+    prompts: &[ssh2::Prompt<'_>],
+    password: &mut Option<&str>,
+    answer: impl FnOnce(Vec<AuthPrompt>) -> Result<Vec<String>>,
+) -> Result<Vec<String>> {
+    ensure!(
+        prompts.len() <= 16 && prompts.iter().all(|p| p.text.len() <= 4096),
+        "Anmeldeabfrage ist zu groß"
+    );
+    let mut interactive = Vec::new();
+    // A server can send several rounds. Consume the login password at most once.
+    let mut login = None;
+    for (index, prompt) in prompts.iter().enumerate() {
+        if is_login_password(&prompt.text) {
+            ensure!(!prompt.echo, "Unsichere Passwortabfrage des SSH-Servers");
+            let value = password.take().context(
+                "Der SSH-Server verlangt ein Passwort. Bitte das Benutzerpasswort der Identität prüfen.",
+            )?;
+            login = Some((index, value));
+        } else {
+            ensure!(
+                is_otp(&prompt.text),
+                "Unbekannte SSH-Anmeldeabfrage. Nur Einmalcodes können interaktiv eingegeben werden."
+            );
+            interactive.push(AuthPrompt {
+                text: prompt.text.to_string(),
+                echo: prompt.echo,
+            });
+        }
+    }
+    let count = interactive.len();
+    let mut answers = if count == 0 {
+        Vec::new()
+    } else {
+        answer(interactive)?
+    };
+    ensure!(
+        answers.len() == count,
+        "Anzahl der Anmeldeantworten stimmt nicht überein"
+    );
+    if let Some((index, value)) = login {
+        answers.insert(index, value.to_owned());
+    }
+    Ok(answers)
+}
+
 pub fn authenticate_interactive(
     session: &Session,
     credential: &Credential,
@@ -112,6 +202,7 @@ pub fn authenticate_interactive(
     {
         struct Prompter<'a, F> {
             answer: &'a mut F,
+            password: Option<&'a str>,
             error: Option<anyhow::Error>,
         }
         impl<F: FnMut(&str, &str, Vec<AuthPrompt>) -> Result<Vec<String>>>
@@ -126,25 +217,11 @@ pub fn authenticate_interactive(
                 if self.error.is_some() {
                     return vec![String::new(); prompts.len()];
                 }
-                let result = (self.answer)(
-                    username,
-                    instructions,
-                    prompts
-                        .iter()
-                        .map(|p| AuthPrompt {
-                            text: p.text.to_string(),
-                            echo: p.echo,
-                        })
-                        .collect(),
-                );
+                let result = answer_challenge(prompts, &mut self.password, |questions| {
+                    (self.answer)(username, instructions, questions)
+                });
                 match result {
-                    Ok(answers) if answers.len() == prompts.len() => answers,
-                    Ok(_) => {
-                        self.error = Some(anyhow::anyhow!(
-                            "Anzahl der Anmeldeantworten stimmt nicht überein"
-                        ));
-                        vec![String::new(); prompts.len()]
-                    }
+                    Ok(answers) => answers,
                     Err(error) => {
                         self.error = Some(error);
                         vec![String::new(); prompts.len()]
@@ -154,6 +231,7 @@ pub fn authenticate_interactive(
         }
         let mut prompter = Prompter {
             answer: &mut answer,
+            password: Some(credential.login_password()).filter(|value| !value.is_empty()),
             error: None,
         };
         session.set_timeout(180_000);
@@ -804,5 +882,51 @@ impl Remote {
     ) -> Result<()> {
         let password = self.sudo.as_ref().context("sudo ist nicht aktiv")?;
         shell_fs::execute(&self.session, password, op, path, input, output, size)
+    }
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    fn prompt(text: &str) -> ssh2::Prompt<'_> {
+        ssh2::Prompt {
+            text: text.into(),
+            echo: false,
+        }
+    }
+
+    #[test]
+    fn only_otp_reaches_dialog_and_answers_keep_server_order() {
+        let prompts = [
+            prompt("One-time password: "),
+            prompt("(user@host) Passwort: "),
+            prompt("TOTP:"),
+        ];
+        let mut password = Some("stored");
+        let answers = answer_challenge(&prompts, &mut password, |questions| {
+            assert_eq!(questions.len(), 2);
+            assert_eq!(questions[0].text, "One-time password: ");
+            assert_eq!(questions[1].text, "TOTP:");
+            Ok(vec!["first".into(), "second".into()])
+        })
+        .unwrap();
+        assert_eq!(answers, ["first", "stored", "second"]);
+        assert!(answer_challenge(&[prompt("Password:")], &mut password, |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn unsafe_and_unknown_questions_do_not_receive_secrets_or_open_dialogs() {
+        for question in [
+            ssh2::Prompt {
+                echo: true,
+                ..prompt("Password:")
+            },
+            prompt("New password:"),
+            prompt("Passphrase:"),
+            prompt("Security question:"),
+        ] {
+            assert!(answer_challenge(&[question], &mut Some("stored"), |_| panic!()).is_err());
+        }
     }
 }

@@ -5,18 +5,21 @@ fn credential(username: &str) -> Credential {
         id: "test".into(),
         name: "OTP test".into(),
         username: username.into(),
-        kind: if username == "key-user" {
+        kind: if username.starts_with("key-") {
             "key"
         } else {
             "password"
         }
         .into(),
-        secret: if username == "key-user" {
+        secret: if username.starts_with("key-") {
             std::fs::read_to_string(std::env::var("NORYN_TEST_OTP_KEY").unwrap()).unwrap()
         } else {
             String::new()
         },
-        password: if username == "password-user" {
+        password: if matches!(
+            username,
+            "password-user" | "pam-user" | "multi-user" | "key-pam"
+        ) {
             "stored-login-password"
         } else {
             ""
@@ -38,6 +41,22 @@ fn actual_keyboard_interactive_handles_key_password_multiple_prompts_and_cancell
 }
 
 fn exercise_authentication(port: u16) {
+    for username in ["pam-user", "key-pam", "key-missing"] {
+        let (session, _) = ssh::handshake("127.0.0.1", port).unwrap();
+        let mut prompted = false;
+        let result = ssh::authenticate_interactive(&session, &credential(username), |_, _, _| {
+            prompted = true;
+            anyhow::bail!("unexpected password dialog")
+        });
+        assert!(!prompted, "{username}");
+        if username == "key-missing" {
+            assert!(result.unwrap_err().to_string().contains("Passwort"));
+            assert!(!session.authenticated());
+        } else {
+            result.unwrap();
+            assert!(session.authenticated());
+        }
+    }
     for username in ["key-user", "password-user", "multi-user"] {
         let (session, _) = ssh::handshake("127.0.0.1", port)
             .unwrap_or_else(|error| panic!("{username} handshake: {error:#}"));
@@ -48,11 +67,8 @@ fn exercise_authentication(port: u16) {
             assert!(instructions.contains("authenticator"));
             assert!(prompts.iter().all(|p| !p.echo));
             assert!(prompts.last().unwrap().text.contains("Verification code"));
-            Ok(if username == "multi-user" {
-                vec!["interactive-password".into(), "123456".into()]
-            } else {
-                vec!["123456".into()]
-            })
+            assert_eq!(prompts.len(), 1);
+            Ok(vec!["123456".into()])
         })
         .unwrap_or_else(|error| panic!("{username}: {error:#}"));
         assert_eq!(prompted, 1);

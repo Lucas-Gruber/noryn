@@ -35,12 +35,12 @@ function onClient(client) {
   client.on('authentication', (context) => {
     const mode = context.username;
     const methods =
-      firstFactor || ['multi-user', 'cancel-user', 'bad-user'].includes(mode)
+      firstFactor || ['pam-user', 'multi-user', 'cancel-user', 'bad-user'].includes(mode)
         ? ['keyboard-interactive']
-        : mode === 'key-user'
+        : mode.startsWith('key-')
           ? ['publickey']
           : ['password'];
-    if (mode === 'key-user' && context.method === 'publickey') {
+    if (mode.startsWith('key-') && context.method === 'publickey') {
       if (
         !context.key.data.equals(allowed.getPublicSSH()) ||
         (context.signature &&
@@ -57,23 +57,26 @@ function onClient(client) {
       return context.reject(['keyboard-interactive'], true);
     }
     if (context.method === 'keyboard-interactive' && methods.includes('keyboard-interactive')) {
-      const prompts =
-        mode === 'multi-user'
-          ? [
-              { prompt: 'Password: ', echo: false },
-              { prompt: 'Verification code: ', echo: false },
-            ]
-          : [{ prompt: 'Verification code: ', echo: false }];
+      const prompts = [];
+      const expected = [];
+      if (['pam-user', 'multi-user', 'key-pam', 'key-missing'].includes(mode)) {
+        prompts.push({ prompt: 'Password: ', echo: false });
+        expected.push('stored-login-password');
+      }
+      if (!['pam-user', 'key-pam', 'key-missing'].includes(mode)) {
+        prompts.push({ prompt: 'Verification code: ', echo: false });
+        expected.push('123456');
+      }
       return context.prompt(
         prompts,
-        'Two-factor authentication',
+        'Authentication',
         'Enter the current authenticator code.',
         (answers) => {
-          const valid =
-            mode === 'multi-user'
-              ? answers[0] === 'interactive-password' && answers[1] === '123456'
-              : answers[0] === '123456';
-          if (valid) context.accept();
+          if (
+            answers.length === expected.length &&
+            expected.every((value, i) => answers[i] === value)
+          )
+            context.accept();
           else context.reject(['keyboard-interactive']);
         },
       );
